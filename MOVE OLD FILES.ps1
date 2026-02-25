@@ -6364,6 +6364,7 @@ function Get-Settings {
         Years       = 0
         Months      = 6
         Days        = 0
+        Mode        = 'Move'
     }
 
     if (-not (Test-Path $registryPath)) { return $default }
@@ -6384,6 +6385,7 @@ function Get-Settings {
     if ($null -ne $prop.Years)  { $settings.Years  = [int]$prop.Years }
     if ($null -ne $prop.Months) { $settings.Months = [int]$prop.Months }
     if ($null -ne $prop.Days)   { $settings.Days   = [int]$prop.Days }
+    if ($prop.Mode -and @('Move','Delete') -contains [string]$prop.Mode) { $settings.Mode = [string]$prop.Mode }
 
     return $settings
 }
@@ -6399,6 +6401,7 @@ function Save-Settings {
     New-ItemProperty -Path $registryPath -Name Years       -Value ([int]$Settings.Years)  -PropertyType DWord       -Force | Out-Null
     New-ItemProperty -Path $registryPath -Name Months      -Value ([int]$Settings.Months) -PropertyType DWord       -Force | Out-Null
     New-ItemProperty -Path $registryPath -Name Days        -Value ([int]$Settings.Days)   -PropertyType DWord       -Force | Out-Null
+    New-ItemProperty -Path $registryPath -Name Mode        -Value ([string]$Settings.Mode) -PropertyType String     -Force | Out-Null
 }
 
 function Parse-AgeString {
@@ -6552,7 +6555,11 @@ function Invoke-MoveOldFiles {
         } catch {
             Write-ShortLog "SKIP: Source invalid/unreadable: $source | $($_.Exception.Message)"
             $currentOp++
-            if ($OnProgress) { $OnProgress.Invoke(($currentOp / $totalOps) * 100) }
+            if ($OnProgress) {
+                $pct = ($currentOp / $totalOps) * 100
+                $remaining = [Math]::Max(0, $totalOps - $currentOp)
+                $OnProgress.Invoke($pct, "Moving source $currentOp/$totalOps. Remaining sources: $remaining")
+            }
             continue
         }
 
@@ -6617,11 +6624,111 @@ function Invoke-MoveOldFiles {
         }
 
         $currentOp++
-        if ($OnProgress) { $OnProgress.Invoke(($currentOp / $totalOps) * 100) }
+        if ($OnProgress) {
+            $pct = ($currentOp / $totalOps) * 100
+            $remaining = [Math]::Max(0, $totalOps - $currentOp)
+            $OnProgress.Invoke($pct, "Moved source $currentOp/$totalOps. Remaining sources: $remaining")
+        }
     }
 
-    if ($OnProgress) { $OnProgress.Invoke(100) }
+    if ($OnProgress) { $OnProgress.Invoke(100, 'Move completed') }
     Write-ShortLog "[$(Get-Date)] Finished successfully"
+}
+
+function Invoke-DeleteOldFiles {
+    param(
+        [string[]]$Sources,
+        [int]$Years = 0,
+        [int]$Months = 6,
+        [int]$Days = 0,
+        [scriptblock]$OnProgress = $null
+    )
+
+    $ErrorActionPreference = 'Stop'
+
+    $tempLogDir = Join-Path $env:TEMP 'isranet'
+    New-Item -Path $tempLogDir -ItemType Directory -Force | Out-Null
+
+    $ageStr   = "{0}y{1}m{2}d" -f $Years, $Months, $Days
+    $shortLog = Join-Path $tempLogDir ("DeleteOlderThan_{0}_{1}.txt" -f $ageStr, (Get-Date -Format 'yyyyMMdd_HHmmss'))
+
+    function Write-DeleteLog {
+        param([string]$Text)
+        $Text | Out-File -FilePath $shortLog -Encoding UTF8 -Append
+    }
+
+    Write-DeleteLog ("[{0}] Started DELETE | Age={1} | Sources={2}" -f (Get-Date), $ageStr, ($Sources -join '; '))
+
+    $cutoff = (Get-Date).AddYears(-$Years).AddMonths(-$Months).AddDays(-$Days)
+    $excludedTop = @('$RECYCLE.BIN', 'System Volume Information')
+
+    $targets = New-Object 'System.Collections.Generic.List[string]'
+
+    foreach ($source in $Sources) {
+        if (-not (Test-Path -LiteralPath $source)) {
+            Write-DeleteLog "SKIP: Source invalid/unreadable: $source"
+            continue
+        }
+
+        $root = [System.IO.Path]::GetFullPath($source)
+        $stack = New-Object 'System.Collections.Generic.Stack[string]'
+        $stack.Push($root)
+
+        while ($stack.Count -gt 0) {
+            $dir = $stack.Pop()
+            try {
+                foreach ($f in [System.IO.Directory]::EnumerateFiles($dir, '*', [System.IO.SearchOption]::TopDirectoryOnly)) {
+                    try {
+                        $fi = New-Object System.IO.FileInfo($f)
+                        if ($fi.LastWriteTime -lt $cutoff) { [void]$targets.Add($f) }
+                    } catch { }
+                }
+
+                foreach ($d in [System.IO.Directory]::EnumerateDirectories($dir, '*', [System.IO.SearchOption]::TopDirectoryOnly)) {
+                    try {
+                        $name = [System.IO.Path]::GetFileName($d)
+                        if ($dir -eq $root -and ($excludedTop -contains $name)) { continue }
+
+                        $di = New-Object System.IO.DirectoryInfo($d)
+                        if (($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+
+                        $stack.Push($d)
+                    } catch { }
+                }
+            } catch { }
+        }
+    }
+
+    $totalFiles = $targets.Count
+    Write-DeleteLog ("Candidates to delete: $totalFiles")
+
+    if ($totalFiles -eq 0) {
+        Write-DeleteLog 'No files to delete for selected age.'
+        if ($OnProgress) { $OnProgress.Invoke(100, 'No files to delete for selected age.') }
+        return [pscustomobject]@{ Deleted = 0; Total = 0 }
+    }
+
+    $processed = 0
+    foreach ($file in $targets) {
+        try {
+            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+            $processed++
+            Write-DeleteLog "REMOVED: $file"
+        } catch {
+            Write-DeleteLog "ERROR removing $file | $($_.Exception.Message)"
+        }
+
+        if ($OnProgress) {
+            $pct = [int](($processed / $totalFiles) * 100)
+            $remaining = [Math]::Max(0, $totalFiles - $processed)
+            $OnProgress.Invoke($pct, "Deleted $processed of $totalFiles files. Remaining: $remaining")
+        }
+    }
+
+    Write-DeleteLog ("[{0}] Finished DELETE | Deleted={1} of {2}" -f (Get-Date), $processed, $totalFiles)
+
+    if ($OnProgress) { $OnProgress.Invoke(100, "Delete completed. Deleted $processed files") }
+    [pscustomobject]@{ Deleted = $processed; Total = $totalFiles }
 }
 
 # ===================== CLI mode =====================
@@ -6654,20 +6761,28 @@ if ($Age) {
 
 $cliRun = $Auto -or $Sources -or $Destination -or $Age
 if ($cliRun) {
-    if ($runSettings.Sources.Count -eq 0 -or [string]::IsNullOrWhiteSpace($runSettings.Destination)) {
-        Write-Error "Not enough parameters (need sources and destination)"
+    if ($runSettings.Sources.Count -eq 0) {
+        Write-Error "Not enough parameters (need at least one source)"
+        exit 1
+    }
+    if ($runSettings.Mode -eq 'Move' -and [string]::IsNullOrWhiteSpace($runSettings.Destination)) {
+        Write-Error "Not enough parameters (move mode requires destination)"
         exit 1
     }
 
     Save-Settings $runSettings
-    Invoke-MoveOldFiles @runSettings
+    if ($runSettings.Mode -eq 'Delete') {
+        Invoke-DeleteOldFiles -Sources $runSettings.Sources -Years $runSettings.Years -Months $runSettings.Months -Days $runSettings.Days | Out-Null
+    } else {
+        Invoke-MoveOldFiles -Sources $runSettings.Sources -Destination $runSettings.Destination -Years $runSettings.Years -Months $runSettings.Months -Days $runSettings.Days
+    }
     exit
 }
 
 # ===================== GUI mode =====================
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'ISRANET MOF'
-$form.Size = New-Object System.Drawing.Size(720, 580)
+$form.Size = New-Object System.Drawing.Size(720, 640)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -6752,22 +6867,36 @@ $btnRemove.ForeColor = 'White'
 $btnRemove.FlatStyle = 'Flat'
 $form.Controls.Add($btnRemove)
 
-# Destination
+# Operation mode + Destination
+$btnModeMove = New-Object System.Windows.Forms.Button
+$btnModeMove.Text = 'Move to Destination'
+$btnModeMove.Size = New-Object System.Drawing.Size(240, 32)
+$btnModeMove.Location = New-Object System.Drawing.Point(20, 265)
+$btnModeMove.FlatStyle = 'Flat'
+$form.Controls.Add($btnModeMove)
+
+$btnModeDelete = New-Object System.Windows.Forms.Button
+$btnModeDelete.Text = 'Delete'
+$btnModeDelete.Size = New-Object System.Drawing.Size(120, 32)
+$btnModeDelete.Location = New-Object System.Drawing.Point(270, 265)
+$btnModeDelete.FlatStyle = 'Flat'
+$form.Controls.Add($btnModeDelete)
+
 $lblDest = New-Object System.Windows.Forms.Label
-$lblDest.Text = 'Move To Destination:'
-$lblDest.Location = New-Object System.Drawing.Point(20, 270)
+$lblDest.Text = 'Destination Folder:'
+$lblDest.Location = New-Object System.Drawing.Point(20, 303)
 $lblDest.AutoSize = $true
 $form.Controls.Add($lblDest)
 
 $txtDest = New-Object System.Windows.Forms.TextBox
-$txtDest.Location = New-Object System.Drawing.Point(20, 300)
+$txtDest.Location = New-Object System.Drawing.Point(20, 325)
 $txtDest.Size = New-Object System.Drawing.Size(580, 28)
 $form.Controls.Add($txtDest)
 
 $btnBrowseDest = New-Object System.Windows.Forms.Button
 $btnBrowseDest.Text = 'Browse'
 $btnBrowseDest.Size = New-Object System.Drawing.Size(80, 28)
-$btnBrowseDest.Location = New-Object System.Drawing.Point(610, 298)
+$btnBrowseDest.Location = New-Object System.Drawing.Point(610, 323)
 $btnBrowseDest.BackColor = [Drawing.Color]::FromArgb(40, 167, 69)
 $btnBrowseDest.ForeColor = 'White'
 $btnBrowseDest.FlatStyle = 'Flat'
@@ -6776,7 +6905,7 @@ $form.Controls.Add($btnBrowseDest)
 # Age group
 $grpAge = New-Object System.Windows.Forms.GroupBox
 $grpAge.Text = 'Move files older than'
-$grpAge.Location = New-Object System.Drawing.Point(20, 340)
+$grpAge.Location = New-Object System.Drawing.Point(20, 365)
 $grpAge.Size = New-Object System.Drawing.Size(670, 70)
 $form.Controls.Add($grpAge)
 
@@ -6819,13 +6948,13 @@ $grpAge.Controls.Add($lblD)
 
 # Progress bar
 $progress = New-Object System.Windows.Forms.ProgressBar
-$progress.Location = New-Object System.Drawing.Point(20, 420)
+$progress.Location = New-Object System.Drawing.Point(20, 450)
 $progress.Size = New-Object System.Drawing.Size(670, 25)
 $form.Controls.Add($progress)
 
 # Status label
 $lblStatus = New-Object System.Windows.Forms.Label
-$lblStatus.Location = New-Object System.Drawing.Point(20, 450)
+$lblStatus.Location = New-Object System.Drawing.Point(20, 480)
 $lblStatus.Size = New-Object System.Drawing.Size(670, 25)
 $lblStatus.ForeColor = 'DarkGreen'
 $lblStatus.TextAlign = 'MiddleLeft'
@@ -6835,7 +6964,7 @@ $form.Controls.Add($lblStatus)
 $btnStart = New-Object System.Windows.Forms.Button
 $btnStart.Text = 'Start'
 $btnStart.Size = New-Object System.Drawing.Size(120, 35)
-$btnStart.Location = New-Object System.Drawing.Point(20, 490)
+$btnStart.Location = New-Object System.Drawing.Point(20, 515)
 $btnStart.BackColor = [Drawing.Color]::FromArgb(40, 167, 69)
 $btnStart.ForeColor = 'White'
 $btnStart.FlatStyle = 'Flat'
@@ -6846,7 +6975,7 @@ $form.Controls.Add($btnStart)
 $btnCheck = New-Object System.Windows.Forms.Button
 $btnCheck.Text = 'Check'
 $btnCheck.Size = New-Object System.Drawing.Size(120, 35)
-$btnCheck.Location = New-Object System.Drawing.Point(160, 490)
+$btnCheck.Location = New-Object System.Drawing.Point(160, 515)
 $btnCheck.BackColor = [Drawing.Color]::FromArgb(0, 120, 215)
 $btnCheck.ForeColor = 'White'
 $btnCheck.FlatStyle = 'Flat'
@@ -6856,7 +6985,7 @@ $form.Controls.Add($btnCheck)
 $btnSchedule = New-Object System.Windows.Forms.Button
 $btnSchedule.Text = 'Schedule'
 $btnSchedule.Size = New-Object System.Drawing.Size(120, 35)
-$btnSchedule.Location = New-Object System.Drawing.Point(300, 490)
+$btnSchedule.Location = New-Object System.Drawing.Point(300, 515)
 $btnSchedule.BackColor = [Drawing.Color]::FromArgb(255, 140, 0)
 $btnSchedule.ForeColor = 'White'
 $btnSchedule.FlatStyle = 'Flat'
@@ -6866,13 +6995,89 @@ $form.Controls.Add($btnSchedule)
 $btnExit = New-Object System.Windows.Forms.Button
 $btnExit.Text = 'Exit'
 $btnExit.Size = New-Object System.Drawing.Size(120, 35)
-$btnExit.Location = New-Object System.Drawing.Point(570, 490)
+$btnExit.Location = New-Object System.Drawing.Point(570, 515)
 $btnExit.BackColor = [Drawing.Color]::FromArgb(108, 117, 125)
 $btnExit.ForeColor = 'White'
 $btnExit.FlatStyle = 'Flat'
 $btnExit.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
 $btnExit.Add_Click({ $form.Close() })
 $form.Controls.Add($btnExit)
+
+$script:CurrentMode = 'Move'
+
+function Set-Mode {
+    param([ValidateSet('Move','Delete')][string]$Mode)
+
+    $script:CurrentMode = $Mode
+    $isMove = $Mode -eq 'Move'
+
+    $btnModeMove.BackColor = if ($isMove) { [Drawing.Color]::FromArgb(0, 120, 215) } else { [Drawing.Color]::FromArgb(108,117,125) }
+    $btnModeMove.ForeColor = 'White'
+    $btnModeDelete.BackColor = if ($isMove) { [Drawing.Color]::FromArgb(108,117,125) } else { [Drawing.Color]::FromArgb(220, 53, 69) }
+    $btnModeDelete.ForeColor = 'White'
+
+    $txtDest.Enabled = $isMove
+    $btnBrowseDest.Enabled = $isMove
+    $lblDest.Enabled = $isMove
+
+    $grpAge.Text = if ($isMove) { 'Move files older than' } else { 'Delete files older than' }
+}
+
+function Show-FolderInputDialog {
+    param([string]$Title, [string]$InitialPath = '')
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = $Title
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MinimizeBox = $false
+    $dlg.MaximizeBox = $false
+    $dlg.Size = New-Object System.Drawing.Size(640, 160)
+
+    $txtPath = New-Object System.Windows.Forms.TextBox
+    $txtPath.Location = New-Object System.Drawing.Point(15, 20)
+    $txtPath.Size = New-Object System.Drawing.Size(500, 26)
+    $txtPath.Text = $InitialPath
+    $dlg.Controls.Add($txtPath)
+
+    $btnBrowseInline = New-Object System.Windows.Forms.Button
+    $btnBrowseInline.Text = 'Browse'
+    $btnBrowseInline.Location = New-Object System.Drawing.Point(525, 18)
+    $btnBrowseInline.Size = New-Object System.Drawing.Size(90, 28)
+    $dlg.Controls.Add($btnBrowseInline)
+
+    $btnOk = New-Object System.Windows.Forms.Button
+    $btnOk.Text = 'OK'
+    $btnOk.Location = New-Object System.Drawing.Point(430, 70)
+    $btnOk.Size = New-Object System.Drawing.Size(90, 30)
+    $btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($btnOk)
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = 'Cancel'
+    $btnCancel.Location = New-Object System.Drawing.Point(525, 70)
+    $btnCancel.Size = New-Object System.Drawing.Size(90, 30)
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($btnCancel)
+
+    $dlg.AcceptButton = $btnOk
+    $dlg.CancelButton = $btnCancel
+
+    $btnBrowseInline.Add_Click({
+        $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
+        if (-not [string]::IsNullOrWhiteSpace($txtPath.Text) -and (Test-Path -LiteralPath $txtPath.Text)) {
+            $fbd.SelectedPath = $txtPath.Text
+        }
+        if ($fbd.ShowDialog() -eq 'OK') { $txtPath.Text = $fbd.SelectedPath }
+    })
+
+    $result = $dlg.ShowDialog($form)
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+        return $txtPath.Text.Trim()
+    }
+
+    return $null
+}
 
 function Get-UISettings {
     @{
@@ -6881,6 +7086,7 @@ function Get-UISettings {
         Years       = [int]$numYears.Value
         Months      = [int]$numMonths.Value
         Days        = [int]$numDays.Value
+        Mode        = $script:CurrentMode
     }
 }
 
@@ -6900,6 +7106,7 @@ $txtDest.Text = $loaded.Destination
 $numYears.Value  = [Math]::Min($numYears.Maximum,  [Math]::Max(0, $loaded.Years))
 $numMonths.Value = [Math]::Min($numMonths.Maximum, [Math]::Max(0, $loaded.Months))
 $numDays.Value   = [Math]::Min($numDays.Maximum,   [Math]::Max(0, $loaded.Days))
+Set-Mode $loaded.Mode
 
 # Save immediately on changes
 $txtDest.Add_TextChanged({ Save-Now })
@@ -6907,12 +7114,14 @@ $numYears.Add_ValueChanged({ Save-Now })
 $numMonths.Add_ValueChanged({ Save-Now })
 $numDays.Add_ValueChanged({ Save-Now })
 
+$btnModeMove.Add_Click({ Set-Mode 'Move'; Save-Now })
+$btnModeDelete.Add_Click({ Set-Mode 'Delete'; Save-Now })
+
 $btnAdd.Add_Click({
-    $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
-    $fbd.Description = 'Select source folder'
-    if ($fbd.ShowDialog() -eq 'OK') {
-        if ($listSources.Items -notcontains $fbd.SelectedPath) {
-            [void]$listSources.Items.Add($fbd.SelectedPath)
+    $path = Show-FolderInputDialog -Title 'Add source folder'
+    if (-not [string]::IsNullOrWhiteSpace($path)) {
+        if ($listSources.Items -notcontains $path) {
+            [void]$listSources.Items.Add($path)
             Save-Now
         }
     }
@@ -6928,10 +7137,9 @@ $btnRemove.Add_Click({
 })
 
 $btnBrowseDest.Add_Click({
-    $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
-    $fbd.Description = 'Select destination folder'
-    if ($fbd.ShowDialog() -eq 'OK') {
-        $txtDest.Text = $fbd.SelectedPath
+    $path = Show-FolderInputDialog -Title 'Select destination folder' -InitialPath $txtDest.Text
+    if (-not [string]::IsNullOrWhiteSpace($path)) {
+        $txtDest.Text = $path
         Save-Now
     }
 })
@@ -6999,7 +7207,7 @@ $btnStart.Add_Click({
         [System.Windows.Forms.MessageBox]::Show('Please select at least one source folder.', 'Error', 'OK', 'Error') | Out-Null
         return
     }
-    if ([string]::IsNullOrWhiteSpace($current.Destination)) {
+    if ($current.Mode -eq 'Move' -and [string]::IsNullOrWhiteSpace($current.Destination)) {
         [System.Windows.Forms.MessageBox]::Show('Please select a destination folder.', 'Error', 'OK', 'Error') | Out-Null
         return
     }
@@ -7019,15 +7227,25 @@ $btnStart.Add_Click({
     $form.Refresh()
 
     try {
-        Invoke-MoveOldFiles @current -OnProgress {
-            param($pct)
-            $v = [Math]::Max(0, [Math]::Min(100, [int]$pct))
-            $progress.Value = $v
-            $lblStatus.Text = "Progress: $v%"
-            $form.Refresh()
+        if ($current.Mode -eq 'Delete') {
+            Invoke-DeleteOldFiles -Sources $current.Sources -Years $current.Years -Months $current.Months -Days $current.Days -OnProgress {
+                param($pct, $text)
+                $v = [Math]::Max(0, [Math]::Min(100, [int]$pct))
+                $progress.Value = $v
+                $lblStatus.Text = if ($text) { $text } else { "Delete progress: $v%" }
+                $form.Refresh()
+            } | Out-Null
+        } else {
+            Invoke-MoveOldFiles -Sources $current.Sources -Destination $current.Destination -Years $current.Years -Months $current.Months -Days $current.Days -OnProgress {
+                param($pct, $text)
+                $v = [Math]::Max(0, [Math]::Min(100, [int]$pct))
+                $progress.Value = $v
+                $lblStatus.Text = if ($text) { $text } else { "Move progress: $v%" }
+                $form.Refresh()
+            }
         }
 
-        $lblStatus.Text = 'Completed successfully!'
+        $lblStatus.Text = if ($current.Mode -eq 'Delete') { 'Delete completed successfully!' } else { 'Move completed successfully!' }
         $lblStatus.ForeColor = 'DarkGreen'
         $progress.Value = 100
     }
@@ -7048,9 +7266,19 @@ $btnStart.Add_Click({
 $btnSchedule.Add_Click({
     $current = Get-UISettings
 
-    if ($current.Sources.Count -eq 0 -or [string]::IsNullOrWhiteSpace($current.Destination)) {
+    if ($current.Sources.Count -eq 0) {
         [System.Windows.Forms.MessageBox]::Show(
-            'Please configure source folders and destination first.',
+            'Please configure at least one source folder first.',
+            'Error',
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        ) | Out-Null
+        return
+    }
+
+    if ($current.Mode -eq 'Move' -and [string]::IsNullOrWhiteSpace($current.Destination)) {
+        [System.Windows.Forms.MessageBox]::Show(
+            'Please configure destination for Move mode first.',
             'Error',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Error
@@ -7135,7 +7363,7 @@ $btnSchedule.Add_Click({
         }
 
         [System.Windows.Forms.MessageBox]::Show(
-            "Scheduled Task successfully created/updated:`r`n$taskPath$taskName`r`nWeekly: Friday 19:00`r`nRunning as: $userName (highest privileges)`r`nScript: $scriptPath",
+            "Scheduled Task successfully created/updated:`r`n$taskPath$taskName`r`nWeekly: Friday 19:00`r`nRunning as: $userName (highest privileges)`r`nScript: $scriptPath`r`nMode from registry at run time: $($current.Mode)",
             "Success",
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Information
